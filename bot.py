@@ -286,6 +286,7 @@ def init_db():
             ("usdt_rate", "REAL"),
             ("currency", "TEXT"),
             ("log_msg_id", "INTEGER"),
+            ("operator", "TEXT"),
         ]:
             try:
                 cursor.execute(f"ALTER TABLE withdrawals ADD COLUMN {col_name} {col_type}")
@@ -312,6 +313,11 @@ def init_db():
             "max_withdraw_bkash": "5000.0",
             "min_withdraw_nagad": "50.0",
             "max_withdraw_nagad": "5000.0",
+            "wd_recharge_active": "OFF",
+            "min_withdraw_recharge": "20.0",
+            "max_withdraw_recharge": "1000.0",
+            "recharge_charge_bdt": "0.0",
+            "recharge_supported_sims": "Grameenphone, Robi, Banglalink, Teletalk, Skitto, Cirkle, Ryze",
             "min_withdraw_usdt": "0.25",
             "max_withdraw_usdt": "100.0",
             "usdt_fee": "0.05",
@@ -425,6 +431,7 @@ MESSAGES = {
         "btn_usdt": "💎 USDT (BEP-20)",
         "btn_binance_uid": "🔶 Binance UID",
         "btn_binance_uid": "🔶 Binance UID",
+        "btn_recharge": "📱 Mobile Recharge",
         "btn_pending_tasks": "📩 Pending Tasks",
         "btn_held_tasks": "⏳ Held Tasks",
         "btn_task_search": "🔍 Task Search",
@@ -562,6 +569,7 @@ MESSAGES = {
         "btn_bkash": "💳 Bkash",
         "btn_nagad": "💳 Nagad",
         "btn_usdt": "💎 USDT (BEP-20)",
+        "btn_recharge": "📱 Mobile Recharge",
         "btn_pending_tasks": "📩 Pending Tasks",
         "btn_held_tasks": "⏳ Held Tasks",
         "btn_task_search": "🔍 Task Search",
@@ -1152,6 +1160,7 @@ STATE_ADMIN_OLD_CAT_EDIT_RATE = 44
 STATE_TASK_OLD_2FA_CAT = 45
 STATE_ADMIN_VIDEO_TUTORIAL = 46
 STATE_ADMIN_WD_SCREENSHOT = 47
+STATE_WD_OPERATOR = 48
 
 # -----------------------------------------------------------------------------
 # DYNAMIC MULTILINGUAL REPLY KEYBOARDS
@@ -1264,6 +1273,7 @@ def get_withdraw_keyboard(user_id: int = None, lang: str = None) -> ReplyKeyboar
     bkash_active = get_setting_val("wd_bkash_active", "ON") == "ON"
     nagad_active = get_setting_val("wd_nagad_active", "ON") == "ON"
     usdt_active = get_setting_val("wd_usdt_active", "ON") == "ON"
+    recharge_active = get_setting_val("wd_recharge_active", "OFF") == "ON"
 
     min_b = float(get_setting_val("min_withdraw_bkash", "50.0"))
     chg_b = float(get_setting_val("bkash_charge_bdt", "0.0"))
@@ -1279,6 +1289,12 @@ def get_withdraw_keyboard(user_id: int = None, lang: str = None) -> ReplyKeyboar
     if nagad_active:
         keyboard.append([kb_btn(n_label, style="primary")])
 
+    if recharge_active:
+        min_r = float(get_setting_val("min_withdraw_recharge", "20.0"))
+        chg_r = float(get_setting_val("recharge_charge_bdt", "0.0"))
+        r_label = f"{tr(l, 'btn_recharge')} -> Min: {min_r:g}৳" + (f" (-{chg_r:g}৳)" if chg_r > 0 else "")
+        keyboard.append([kb_btn(r_label, style="success")])
+
     if usdt_active:
         keyboard.append([
             kb_btn(tr(l, "btn_usdt"), style="success"),
@@ -1287,6 +1303,19 @@ def get_withdraw_keyboard(user_id: int = None, lang: str = None) -> ReplyKeyboar
 
     keyboard.append([kb_btn(tr(l, "btn_main_menu"), style="danger")])
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+def get_recharge_operators() -> list:
+    raw = get_setting_val("recharge_supported_sims", "Grameenphone, Robi, Banglalink, Teletalk, Skitto, Cirkle, Ryze")
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+def get_recharge_operator_keyboard(user_id: int = None, lang: str = None) -> ReplyKeyboardMarkup:
+    l = lang or get_user_lang(user_id)
+    ops = get_recharge_operators()
+    rows = []
+    for i in range(0, len(ops), 2):
+        rows.append([kb_btn(op, style="success" if (i // 2) % 2 == 0 else "primary") for op in ops[i:i+2]])
+    rows.append([kb_btn(tr(l, "btn_cancel"), style="danger")])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def get_cancel_keyboard(user_id: int = None, lang: str = None) -> ReplyKeyboardMarkup:
     l = lang or get_user_lang(user_id)
@@ -1373,7 +1402,12 @@ async def post_payout_log(
         u = get_user_data(user_id)
         uname = html.escape(u["full_name"]) if (u and u["full_name"]) else f"User {user_id}"
         masked = html.escape(_mask_account(number))
-        m_label = "USDT (BEP20)" if method == "usdt" else "Binance UID" if method == "binance_uid" else method.upper()
+        m_label = "USDT (BEP20)" if method == "usdt" else "Binance UID" if method == "binance_uid" else "MOBILE RECHARGE" if method == "recharge" else method.upper()
+        if method == "recharge":
+            with get_db() as conn:
+                op_row = conn.execute("SELECT operator FROM withdrawals WHERE id = ?", (wd_id,)).fetchone()
+            if op_row and op_row["operator"]:
+                m_label = f"MOBILE RECHARGE ({op_row['operator']})"
         if status_kind == "pending":
             msg = (
                 f"⏳ <b>New Withdraw Request (#{wd_id})</b>\n"
@@ -2227,7 +2261,11 @@ async def handle_old_single_or_bulk_start(update: Update, context: ContextTypes.
 
     title = "📦 <b>Bulk Old Gmail</b>" if mode == "bulk" else "♻️ <b>Single Old Gmail</b>"
     await update.message.reply_text(
-        f"{title}\n━━━━━━━━━━━━━━━━━━━━━━\nকোন সাল/ক্যাটাগরির Old Gmail জমা দেবেন? নিচে থেকে বেছে নিন:",
+        f"{title}\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        "📅 <b>আপনার Gmail কত সালে খোলা?</b> সেই সাল যে রেঞ্জে পড়ে, সেই ক্যাটাগরি বেছে নিন।\n\n"
+        "🔎 <b>সাল বের করার নিয়ম:</b> Gmail অ্যাপে <b>All Mail</b>-এ যান → একদম নিচে (সবচেয়ে পুরোনো ইমেইল) স্ক্রল করুন → Google-এর Welcome ইমেইলের সালটাই আপনার অ্যাকাউন্ট খোলার সাল।\n\n"
+        "💡 <b>উদাহরণ:</b> অ্যাকাউন্ট 2018 সালে খোলা হলে <b>2015 - 2025</b> ক্যাটাগরি সিলেক্ট করুন।\n\n"
+        "⚠️ ভুল সালের ক্যাটাগরিতে জমা দিলে কাজ <b>Rejected</b> হবে!",
         reply_markup=InlineKeyboardMarkup(buttons),
         parse_mode=ParseMode.HTML
     )
@@ -2563,7 +2601,11 @@ async def handle_2fa_gmail_start(update: Update, context: ContextTypes.DEFAULT_T
                 buttons.append([ikb_btn(f"{c['label']} (2FA) — ৳{r2:g}", style="primary", callback_data=f"old2facat_{c['cat_key']}")])
             buttons.append([ikb_btn(tr(user_id, "btn_cancel"), style="danger", callback_data="twofa_gmail_cancel")])
             await update.message.reply_text(
-                "🔐 <b>Old Gmail 2FA</b>\n━━━━━━━━━━━━━━━━━━━━━━\nকোন ক্যাটাগরির Old Gmail 2FA জমা দেবেন? নিচে থেকে বেছে নিন:",
+                "🔐 <b>Old Gmail 2FA</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                "📅 <b>আপনার Gmail কত সালে খোলা?</b> সেই সাল যে রেঞ্জে পড়ে, সেই ক্যাটাগরি বেছে নিন।\n\n"
+                "🔎 <b>সাল বের করার নিয়ম:</b> Gmail অ্যাপে <b>All Mail</b>-এ যান → একদম নিচে (সবচেয়ে পুরোনো ইমেইল) স্ক্রল করুন → Google-এর Welcome ইমেইলের সালটাই আপনার অ্যাকাউন্ট খোলার সাল।\n\n"
+                "💡 <b>উদাহরণ:</b> অ্যাকাউন্ট 2018 সালে খোলা হলে <b>2015 - 2025</b> ক্যাটাগরি সিলেক্ট করুন।\n\n"
+                "⚠️ ভুল সালের ক্যাটাগরিতে জমা দিলে কাজ <b>Rejected</b> হবে!",
                 reply_markup=InlineKeyboardMarkup(buttons),
                 parse_mode=ParseMode.HTML
             )
@@ -2995,8 +3037,9 @@ async def handle_withdraw_start(update: Update, context: ContextTypes.DEFAULT_TY
     bkash_active = get_setting_val("wd_bkash_active", "ON") == "ON"
     nagad_active = get_setting_val("wd_nagad_active", "ON") == "ON"
     usdt_active = get_setting_val("wd_usdt_active", "ON") == "ON"
+    recharge_active = get_setting_val("wd_recharge_active", "OFF") == "ON"
 
-    if not bkash_active and not nagad_active and not usdt_active:
+    if not bkash_active and not nagad_active and not usdt_active and not recharge_active:
         await update.message.reply_text(tr(user_id, "wd_all_disabled"), reply_markup=get_main_keyboard(user_id))
         return ConversationHandler.END
 
@@ -3014,6 +3057,11 @@ async def handle_withdraw_start(update: Update, context: ContextTypes.DEFAULT_TY
         mn = float(get_setting_val("min_withdraw_nagad", "50.0"))
         cn = float(get_setting_val("nagad_charge_bdt", "0.0"))
         gw_lines.append(f"• **Nagad:** Min `৳{mn:g}`" + (f" *(Charge: ৳{cn:g})*" if cn > 0 else " *(No Charge)*"))
+    if recharge_active:
+        mr = float(get_setting_val("min_withdraw_recharge", "20.0"))
+        cr = float(get_setting_val("recharge_charge_bdt", "0.0"))
+        sims = get_setting_val("recharge_supported_sims", "Grameenphone, Robi, Banglalink, Teletalk, Skitto, Cirkle, Ryze")
+        gw_lines.append(f"• **📱 Mobile Recharge:** Min `৳{mr:g}`" + (f" *(Charge: ৳{cr:g})*" if cr > 0 else " *(No Charge)*") + f"\n  📶 সাপোর্টেড SIM: *{sims}*")
     if usdt_active:
         mu = float(get_setting_val("min_withdraw_usdt", "0.5"))
         cu = float(get_setting_val("usdt_charge_usdt", "0.05"))
@@ -3057,12 +3105,24 @@ async def handle_withdraw_method(update: Update, context: ContextTypes.DEFAULT_T
     elif "Binance UID" in text:
         if get_setting_val("wd_usdt_active", "ON") == "ON":
             method = "binance_uid"
+    elif "Recharge" in text or "রিচার্জ" in text:
+        if get_setting_val("wd_recharge_active", "OFF") == "ON":
+            method = "recharge"
 
     if not method:
         await update.message.reply_text(tr(user_id, "wd_invalid_method"), reply_markup=get_withdraw_keyboard(user_id))
         return STATE_WD_METHOD
 
     context.user_data["wd_method"] = method
+
+    if method == "recharge":
+        await update.message.reply_text(
+            "📱 **Mobile Recharge**\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            "📶 কোন অপারেটরের SIM-এ রিচার্জ নিবেন? নিচের বাটন থেকে বেছে নিন:",
+            reply_markup=get_recharge_operator_keyboard(user_id),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return STATE_WD_OPERATOR
 
     if method == "usdt":
         prompt_line = "আপনার **USDT (BEP-20)** ওয়ালেট অ্যাড্রেসটি লিখুন:"
@@ -3080,6 +3140,33 @@ async def handle_withdraw_method(update: Update, context: ContextTypes.DEFAULT_T
         f"📥 {prompt_line}"
     )
     await update.message.reply_text(msg, reply_markup=get_cancel_only_keyboard(user_id), parse_mode=ParseMode.MARKDOWN)
+    return STATE_WD_NUMBER
+
+async def handle_withdraw_operator(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    text = (update.message.text or "").strip()
+
+    if text in ["❌ বাতিল", "❌ Cancel", "🏠 মূল মেনু", "🏠 Main Menu", "🔙 মূল মেনু", "মূল মেনু", "🔙 Main Menu", "Main Menu"]:
+        await update.message.reply_text(tr(user_id, "operation_cancelled"), reply_markup=get_main_keyboard(user_id))
+        return ConversationHandler.END
+
+    ops = get_recharge_operators()
+    match = next((op for op in ops if op.lower() == text.lower()), None)
+    if not match:
+        await update.message.reply_text(
+            "❌ নিচের বাটন থেকে একটি অপারেটর বেছে নিন:",
+            reply_markup=get_recharge_operator_keyboard(user_id)
+        )
+        return STATE_WD_OPERATOR
+
+    context.user_data["wd_operator"] = match
+    await update.message.reply_text(
+        f"💸 **উইথড্র — 📱 Mobile Recharge ({match})**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📥 যে **{match} SIM নম্বরে রিচার্জ** নিতে চান সেটি লিখুন (১১ ডিজিট):",
+        reply_markup=get_cancel_only_keyboard(user_id),
+        parse_mode=ParseMode.MARKDOWN
+    )
     return STATE_WD_NUMBER
 
 async def handle_withdraw_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3135,10 +3222,12 @@ async def handle_withdraw_number(update: Update, context: ContextTypes.DEFAULT_T
     else:
         chg_bdt = float(get_setting_val(f"{method}_charge_bdt", "0.0"))
         chg_line = f"\n💳 **চার্জ:** `৳{chg_bdt:g}`" if chg_bdt > 0 else "\n💳 **চার্জ:** `ফ্রি (৳০)`"
+        m_disp = f"📱 MOBILE RECHARGE ({context.user_data.get('wd_operator', '')})" if method == "recharge" else f"💳 {method.upper()}"
+        num_label = "রিচার্জ SIM" if method == "recharge" else "নম্বর"
         msg = (
-            f"💸 **উইথড্র — 💳 {method.upper()}**\n"
+            f"💸 **উইথড্র — {m_disp}**\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📞 **নম্বর:** `{number}`\n"
+            f"📞 **{num_label}:** `{number}`\n"
             f"💰 **ব্যালেন্স:** `৳{user_data['balance']:.2f}`\n"
             f"🔻 **সর্বনিম্ন:** `৳{min_limit:g}`  |  🔺 **সর্বোচ্চ:** `৳{max_limit:g}`"
             f"{chg_line}\n"
@@ -3207,12 +3296,13 @@ async def handle_withdraw_amount(update: Update, context: ContextTypes.DEFAULT_T
         cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (debit_amount_bdt, user_id))
         cursor.execute(
             """INSERT INTO withdrawals
-               (user_id, method, number, amount, status, created_at, usdt_amount, usdt_fee, usdt_rate, currency)
-               VALUES (?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?)""",
+               (user_id, method, number, amount, status, created_at, usdt_amount, usdt_fee, usdt_rate, currency, operator)
+               VALUES (?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?)""",
             (
                 user_id, method, number, debit_amount_bdt, now,
                 usdt_amount, fee_usdt, usdt_rate,
-                "USDT" if method in ("usdt", "binance_uid") else "BDT"
+                "USDT" if method in ("usdt", "binance_uid") else "BDT",
+                context.user_data.get("wd_operator", "") if method == "recharge" else ""
             )
         )
         wd_id = cursor.lastrowid
@@ -3236,7 +3326,7 @@ async def handle_withdraw_amount(update: Update, context: ContextTypes.DEFAULT_T
         shown_currency = "৳"
 
     await update.message.reply_text(
-        tr(user_id, "wd_success_msg", wd_id=wd_id, amount=shown_amount, fee_text=fee_text, method=("USDT (BEP20)" if method == "usdt" else "Binance UID" if method == "binance_uid" else method.upper()), number=number).replace("৳", shown_currency),
+        tr(user_id, "wd_success_msg", wd_id=wd_id, amount=shown_amount, fee_text=fee_text, method=("USDT (BEP20)" if method == "usdt" else "Binance UID" if method == "binance_uid" else f"MOBILE RECHARGE ({context.user_data.get('wd_operator', '')})" if method == "recharge" else method.upper()), number=number).replace("৳", shown_currency),
         reply_markup=get_main_keyboard(user_id),
         parse_mode=ParseMode.MARKDOWN
     )
@@ -3248,12 +3338,20 @@ async def handle_withdraw_amount(update: Update, context: ContextTypes.DEFAULT_T
         admin_id_setting = ADMIN_ID or get_setting_val("admin_id", "")
         admins = [int(x.strip()) for x in admin_id_setting.split(",") if x.strip().isdigit()]
 
+    wd_op = context.user_data.get("wd_operator", "")
+    wd_method_label = (
+        "USDT (BEP20)" if method == "usdt"
+        else "Binance UID" if method == "binance_uid"
+        else (f"MOBILE RECHARGE ({wd_op})" if wd_op else "MOBILE RECHARGE") if method == "recharge"
+        else method.upper()
+    )
     admin_msg = (
         f"💸 <b>নতুন উইথড্র রিকোয়েস্ট! / New Withdraw Request!</b>\n\n"
         f"🆔 <b>উইথড্র আইডি:</b> #{wd_id}\n"
         f"👤 <b>ইউজার আইডি:</b> <code>{user_id}</code>\n"
         f"💵 <b>পরিমাণ:</b> " + (f"${usdt_amount:.4f} USDT (Debit: ৳{debit_amount_bdt:.2f})" if method in ("usdt", "binance_uid") else f"৳{amount:.2f}{fee_text}") + "\n"
-        f"📱 <b>গেটওয়ে:</b> {('USDT (BEP20)' if method == 'usdt' else 'Binance UID' if method == 'binance_uid' else method.upper())} - <code>{number}</code>"
+        f"📱 <b>গেটওয়ে:</b> {wd_method_label} - <code>{number}</code>"
+        + (f"\n📶 <b>অপারেটর:</b> {html.escape(wd_op)}\n\n⚠️ <b>bKash/Nagad দিয়ে এই SIM নম্বরে মোবাইল রিচার্জ করে তারপর Approve/Pay করুন।</b>" if method == "recharge" else "")
     )
     buttons = [
         [
@@ -4511,7 +4609,10 @@ async def admin_withdraw_requests(update: Update, context: ContextTypes.DEFAULT_
     msg = tr(user_id, "admin_pending_wds_title")
     keyboard = []
     for wd in wds:
-        msg += f"🆔 #{wd['id']} | {wd['method'].upper()} | ৳{wd['amount']:.2f} | <code>{wd['number']}</code>\n"
+        m_show = wd['method'].upper()
+        if wd['method'] == 'recharge' and 'operator' in wd.keys() and wd['operator']:
+            m_show = f"RECHARGE ({wd['operator']})"
+        msg += f"🆔 #{wd['id']} | {m_show} | ৳{wd['amount']:.2f} | <code>{wd['number']}</code>\n"
         keyboard.append([
             ikb_btn(f"✅ App #{wd['id']}", style="success", callback_data=f"adm_app_wd_{wd['id']}"),
             ikb_btn(f"📸 SS #{wd['id']}", style="primary", callback_data=f"adm_pay_ss_wd_{wd['id']}"),
@@ -4539,15 +4640,18 @@ def _build_sys_wd_menu():
     bk = get_setting_val("wd_bkash_active", "ON")
     ng = get_setting_val("wd_nagad_active", "ON")
     us = get_setting_val("wd_usdt_active", "ON")
+    rc = get_setting_val("wd_recharge_active", "OFF")
     msg = (
         f"💸 <b>Withdraw Settings</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• 💳 Bkash: <b>{bk}</b> | 💳 Nagad: <b>{ng}</b> | 💎 USDT/Binance: <b>{us}</b>\n\n"
+        f"• 💳 Bkash: <b>{bk}</b> | 💳 Nagad: <b>{ng}</b> | 💎 USDT/Binance: <b>{us}</b>\n"
+        f"• 📱 Mobile Recharge: <b>{rc}</b>\n\n"
         f"যেকোনো মেথডে ক্লিক করে তার Limit, Charge ও ON/OFF সেট করুন:"
     )
     kb = InlineKeyboardMarkup([
         [ikb_btn(f"💳 Bkash ({bk})", style="primary", callback_data="adm_wd_cfg_bkash"),
          ikb_btn(f"💳 Nagad ({ng})", style="success", callback_data="adm_wd_cfg_nagad")],
         [ikb_btn(f"💎 USDT & Binance ({us})", style="primary", callback_data="adm_wd_cfg_usdt")],
+        [ikb_btn(f"📱 Mobile Recharge ({rc})", style="success", callback_data="adm_wd_cfg_recharge")],
         [ikb_btn("↩️ Back to Settings", style="danger", callback_data="adm_sys_home")]
     ])
     return msg, kb
@@ -4573,6 +4677,24 @@ def _build_sys_wd_method_menu(method: str):
             [ikb_btn(f"Status: {on}", style="success", callback_data="adm_toggle_wd_nagad_active"),
              ikb_btn("✏️ Min/Max", style="primary", callback_data="adm_edit_nagad_limits")],
             [ikb_btn(f"💸 Charge: ৳{ch}", style="primary", callback_data="adm_edit_nagad_charge_bdt")],
+            [ikb_btn("↩️ Back to Withdraw", style="danger", callback_data="adm_sys_wd")]
+        ])
+    elif method == "recharge":
+        on = get_setting_val("wd_recharge_active", "OFF")
+        mn, mx = get_setting_val("min_withdraw_recharge", "20.0"), get_setting_val("max_withdraw_recharge", "1000.0")
+        ch = get_setting_val("recharge_charge_bdt", "0.0")
+        sims = get_setting_val("recharge_supported_sims", "Grameenphone, Robi, Banglalink, Teletalk, Skitto, Cirkle, Ryze")
+        msg = (
+            f"📱 <b>Mobile Recharge Settings</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"স্ট্যাটাস: <b>{on}</b>\nলিমিট: ৳{mn} – ৳{mx}\nচার্জ: ৳{ch}\n"
+            f"📶 সাপোর্টেড SIM: <b>{html.escape(sims)}</b>\n\n"
+            f"ইউজার তার SIM নম্বর দিবে — আপনি bKash/Nagad দিয়ে সেই নম্বরে রিচার্জ করে পেমেন্ট করবেন।"
+        )
+        kb = InlineKeyboardMarkup([
+            [ikb_btn(f"Status: {on}", style="success", callback_data="adm_toggle_wd_recharge_active"),
+             ikb_btn("✏️ Min/Max", style="primary", callback_data="adm_edit_recharge_limits")],
+            [ikb_btn(f"💸 Charge: ৳{ch}", style="primary", callback_data="adm_edit_recharge_charge_bdt")],
+            [ikb_btn("📶 Supported SIMs এডিট", style="success", callback_data="adm_edit_recharge_supported_sims")],
             [ikb_btn("↩️ Back to Withdraw", style="danger", callback_data="adm_sys_wd")]
         ])
     else:
@@ -5055,7 +5177,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
 
-    if data in ["adm_edit_bkash_limits", "adm_edit_nagad_limits", "adm_edit_usdt_limits"]:
+    if data in ["adm_edit_bkash_limits", "adm_edit_nagad_limits", "adm_edit_usdt_limits", "adm_edit_recharge_limits"]:
         m_name = data.replace("adm_edit_", "").replace("_limits", "")
         context.user_data["edit_limits_method"] = m_name
         current_min = get_setting_val(f"min_withdraw_{m_name}", "50.0")
@@ -5071,8 +5193,9 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     if data == "adm_oldcat_add":
         await query.edit_message_text(
             "➕ <b>নতুন Old Gmail ক্যাটাগরি যোগ করুন</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "ফরম্যাট: <code>নাম | রেট</code>\n\n"
-            "উদাহরণ:\n<code>2015 - 2018 Old | 80</code>\n<code>2019 - 2025 Old | 35</code>",
+            "ফরম্যাট: <code>নাম | Normal রেট | 2FA রেট</code>\n\n"
+            "উদাহরণ:\n<code>2015 - 2018 Old | 80 | 100</code>\n<code>2019 - 2025 Old | 35 | 40</code>\n\n"
+            "2FA রেট না দিলে ডিফল্ট ৳40 বসবে। পরে আলাদাভাবে দুই রেটই এডিট করা যাবে।",
             parse_mode=ParseMode.HTML
         )
         return STATE_ADMIN_OLD_CAT_ADD
@@ -6145,6 +6268,7 @@ def main():
     btn_nagad_re = r"^💳\ Nagad(?: -> .*)?$"
     btn_usdt_re = r"^💎\ USDT\ \(BEP\-20\)$"
     btn_binance_uid_re = r"^🔶\ Binance\ UID$"
+    btn_recharge_re = r"^📱\ Mobile\ Recharge(?: -> .*)?$"
 
     btn_adm_pending_re = r"^📩\ Pending\ Tasks$"
     btn_adm_held_re = r"^⏳\ Held\ Tasks$"
@@ -6394,6 +6518,12 @@ def main():
                 MessageHandler(filters.Regex(btn_nagad_re), handle_withdraw_method),
                 MessageHandler(filters.Regex(btn_usdt_re), handle_withdraw_method),
                 MessageHandler(filters.Regex(btn_binance_uid_re), handle_withdraw_method),
+                MessageHandler(filters.Regex(btn_recharge_re), handle_withdraw_method),
+            ],
+            STATE_WD_OPERATOR: [
+                MessageHandler(filters.Regex(btn_cancel_re), cancel_operation),
+                MessageHandler(filters.Regex(btn_main_menu_re), start_command),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_withdraw_operator),
             ],
             STATE_WD_NUMBER: [
                 MessageHandler(filters.Regex(btn_cancel_re), cancel_operation),
