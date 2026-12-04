@@ -373,6 +373,7 @@ def init_db():
             "task_notify_chat": "",
             "wd_notify_chat": "",
             "backup_notify_chat": "",
+            "ref_notify_chat": "",
             "work_rules_text": "📖 <b>কাজের নিয়মাবলি (Work Rules)</b>\n━━━━━━━━━━━━━━━━━━━━━━\n১. প্রতিটি Gmail অবশ্যই নির্ধারিত পাসওয়ার্ড দিয়ে তৈরি করতে হবে।\n২. ভুয়া বা একই Gmail বারবার জমা দেবেন না।\n৩. রিভিউ হতে সাধারণত ২৪–৪৮ ঘণ্টা সময় লাগে।\n৪. মিনিমাম ব্যালেন্স হলেই সাথে সাথে Withdraw করতে পারবেন।",
         }
 
@@ -891,6 +892,17 @@ def award_referral_commission(cursor, sub_id: int, sub_user_id: int, reward_amou
         (commission_bonus, commission_bonus, referrer_id)
     )
     return referrer_id, commission_bonus
+
+async def send_ref_notify_group(context, msg_text: str):
+    """Send referral join or commission alert to configured ref_notify_chat group/channel."""
+    chat_val = get_setting_val("ref_notify_chat", "").strip()
+    if not chat_val:
+        return
+    try:
+        target_chat = int(chat_val) if chat_val.lstrip("-").isdigit() else chat_val
+        await context.bot.send_message(chat_id=target_chat, text=msg_text, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        logger.warning(f"Failed to send referral group notification to {chat_val}: {e}")
 
 def register_user(tg_user, referred_by_id=None):
     user_id = tg_user.id
@@ -1556,6 +1568,16 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     text=alert_msg,
                     parse_mode=ParseMode.HTML
                 )
+            if ref_user:
+                ref_uname = f"@{ref_user['username']}" if ref_user['username'] else html.escape(ref_user['full_name'] or 'User')
+                new_uname = f"@{user.username}" if user.username else html.escape(user.first_name or 'User')
+                grp_msg = (
+                    f"👥 <b>নতুন রেফারেল শুরু হয়েছে!</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"👤 <b>নতুন ইউজার:</b> {html.escape(new_uname)} (<code>{user_id}</code>)\n"
+                    f"🤝 <b>রেফার করেছেন:</b> {html.escape(ref_uname)} (<code>{referred_by_id}</code>)\n"
+                    f"📊 <b>রেফারারের মোট রেফার:</b> <code>{int(ref_user['ref_count'] or 0)}</code> জন"
+                )
+                await send_ref_notify_group(context, grp_msg)
         except Exception as e:
             logger.error(f"Failed to send referral alert to {referred_by_id}: {e}")
 
@@ -3981,6 +4003,17 @@ async def process_bulk_approve(update: Update, context: ContextTypes.DEFAULT_TYP
                         )
                     except Exception as e:
                         logger.error(f"Failed to notify referrer {referrer_id}: {e}")
+                    _ref_u = get_user_data(referrer_id)
+                    _wrk_u = get_user_data(sub_user_id)
+                    _ref_lbl = f"@{_ref_u['username']}" if (_ref_u and _ref_u['username']) else (html.escape(_ref_u['full_name']) if _ref_u else str(referrer_id))
+                    _wrk_lbl = f"@{_wrk_u['username']}" if (_wrk_u and _wrk_u['username']) else (html.escape(_wrk_u['full_name']) if _wrk_u else str(sub_user_id))
+                    await send_ref_notify_group(
+                        context,
+                        f"💰 <b>রেফারেল কমিশন যুক্ত হয়েছে!</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🤝 <b>রেফারার:</b> {html.escape(_ref_lbl)} (<code>{referrer_id}</code>)\n"
+                        f"👤 <b>ওয়ার্কার:</b> {html.escape(_wrk_lbl)} (<code>{sub_user_id}</code>)\n"
+                        f"📝 <b>Task ID:</b> <code>#{sub_id}</code> | <b>কমিশন:</b> <code>+৳{commission_bonus:.2f}</code>"
+                    )
 
                 conn.commit()
                 approved_count += 1
@@ -4420,6 +4453,7 @@ def _build_ref_settings_view(user_id: int):
             ikb_btn("📈 User-wise Report", style="primary", callback_data="adm_ref_report_0"),
         ],
         [ikb_btn("🎁 Custom User Bonus (৳)", style="primary", callback_data="adm_usr_set_ref")],
+        [ikb_btn("🔔 Set Ref Notify Group", style="success", callback_data="adm_edit_ref_notify_chat")],
         [ikb_btn("↩️ Admin Menu", style="danger", callback_data="adm_back_to_admin")]
     ])
     return msg, kb
@@ -5365,6 +5399,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             [ikb_btn("📥 Task Notify Chat", style="primary", callback_data="adm_edit_task_notify_chat")],
             [ikb_btn("💸 Withdraw Notify Chat", style="success", callback_data="adm_edit_wd_notify_chat")],
             [ikb_btn("💾 Backup Notify Chat", style="primary", callback_data="adm_edit_backup_notify_chat")],
+            [ikb_btn("👥 Referral Notify Chat", style="success", callback_data="adm_edit_ref_notify_chat")],
             [ikb_btn("↩️ Back to Settings", style="danger", callback_data="adm_sys_home")]
         ])
         await query.edit_message_text("🔔 <b>Notification & Backup Chats</b>", reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -5657,6 +5692,17 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                     )
                 except Exception as e:
                     logger.error(f"Error notifying referrer {referrer_id}: {e}")
+                _ref_u = get_user_data(referrer_id)
+                _wrk_u = get_user_data(sub["user_id"])
+                _ref_lbl = f"@{_ref_u['username']}" if (_ref_u and _ref_u['username']) else (html.escape(_ref_u['full_name']) if _ref_u else str(referrer_id))
+                _wrk_lbl = f"@{_wrk_u['username']}" if (_wrk_u and _wrk_u['username']) else (html.escape(_wrk_u['full_name']) if _wrk_u else str(sub["user_id"]))
+                await send_ref_notify_group(
+                    context,
+                    f"💰 <b>রেফারেল কমিশন যুক্ত হয়েছে!</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🤝 <b>রেফারার:</b> {html.escape(_ref_lbl)} (<code>{referrer_id}</code>)\n"
+                    f"👤 <b>ওয়ার্কার:</b> {html.escape(_wrk_lbl)} (<code>{sub['user_id']}</code>)\n"
+                    f"📝 <b>Task ID:</b> <code>#{sub_id}</code> | <b>কমিশন:</b> <code>+৳{commission_bonus:.2f}</code>"
+                )
             conn.commit()
 
         task_display = sub["task_type"].upper()
@@ -6161,7 +6207,7 @@ async def process_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if key in ("support_handle", "official_channel_link"):
             if not val.startswith("http://") and not val.startswith("https://"):
                 val = "https://t.me/" + val.lstrip("@").strip()
-        if key in ("task_notify_chat", "wd_notify_chat", "backup_notify_chat", "payout_log_chat"):
+        if key in ("task_notify_chat", "wd_notify_chat", "backup_notify_chat", "payout_log_chat", "ref_notify_chat"):
             if val.lower() in ("off", "default", "reset", "none", "clear"):
                 val = ""
         if key in ("ref_fixed_amount", "ref_bonus_percent"):
