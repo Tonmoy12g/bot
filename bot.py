@@ -301,6 +301,23 @@ def init_db():
         )
         """)
 
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS referral_commissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            referrer_id INTEGER NOT NULL,
+            referred_user_id INTEGER NOT NULL,
+            submission_id INTEGER NOT NULL UNIQUE,
+            task_amount REAL NOT NULL,
+            commission_mode TEXT NOT NULL,
+            commission_rate REAL NOT NULL,
+            commission_amount REAL NOT NULL,
+            status TEXT DEFAULT 'Credited',
+            created_at TIMESTAMP
+        )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_ref_comm_referrer ON referral_commissions(referrer_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_ref_comm_sub ON referral_commissions(submission_id)")
+
         default_settings = {
             "gmail_task_price": "22.00",
             "gmail_default_password": "aass1122",
@@ -329,6 +346,9 @@ def init_db():
             "welcome_banner_file_id": "",
             "support_handle": "https://t.me/TrustVaultMailsOwners",
             "official_channel_link": "https://t.me/TrustVaultMailsOfficial",
+            "referral_system_active": "ON",
+            "ref_commission_mode": "percent",
+            "ref_fixed_amount": "5.0",
             "ref_bonus_percent": "10.0",
             "force_join_enabled": "OFF",
             "force_channels_list": "@TrustVaultMailsOfficial|https://t.me/TrustVaultMailsOfficial",
@@ -450,6 +470,7 @@ MESSAGES = {
         "btn_excel_export": "📊 Spreadsheet UI",
         "btn_user_mgmt": "👥 User Management",
         "btn_admin_mgmt": "👑 Admin Control",
+        "btn_adm_ref_settings": "👥 Referral Settings",
 
         "maintenance_msg": "⚙️ **বটটি বর্তমানে মেইনটেনেন্স মোডে রয়েছে। দয়া করে কিছুক্ষণ পর চেষ্টা করুন।**",
         "banned_msg": "❌ আপনার অ্যাকাউন্টটি সিস্টেমে নিষিদ্ধ করা হয়েছে।",
@@ -588,6 +609,7 @@ MESSAGES = {
         "btn_excel_export": "📊 Spreadsheet UI",
         "btn_user_mgmt": "👥 User Management",
         "btn_admin_mgmt": "👑 Admin Control",
+        "btn_adm_ref_settings": "👥 Referral Settings",
 
         "maintenance_msg": "⚙️ **The bot is currently under maintenance. Please try again later.**",
         "banned_msg": "❌ Your account has been banned from the system.",
@@ -815,13 +837,60 @@ def get_user_data(user_id: int):
         None
 
 
-def get_referrer_commission(referrer_id: int, reward_amount: float) -> float:
-    """Return fixed custom referral bonus if set for referrer, else global % commission."""
+def get_referrer_commission_details(referrer_id: int, reward_amount: float) -> Tuple[float, str, float]:
+    """Return (commission_amount, mode, rate_value) respecting ON/OFF, custom fixed, global fixed, and percentage modes."""
+    if get_setting_val("referral_system_active", "ON").strip().upper() != "ON":
+        return 0.0, "off", 0.0
     ref_user = get_user_data(referrer_id)
-    if ref_user and ref_user["custom_ref_fixed"] is not None:
-        return float(ref_user["custom_ref_fixed"])
-    commission_percent = float(get_setting_val("ref_bonus_percent", "10.0"))
-    return float(reward_amount) * (commission_percent / 100.0)
+    if not ref_user or bool(ref_user["is_banned"]):
+        return 0.0, "inactive", 0.0
+    if ref_user["custom_ref_fixed"] is not None:
+        fixed_val = max(0.0, float(ref_user["custom_ref_fixed"]))
+        return round(fixed_val, 2), "custom_fixed", fixed_val
+    mode = get_setting_val("ref_commission_mode", "percent").strip().lower()
+    if mode == "fixed":
+        fixed_amt = max(0.0, float(get_setting_val("ref_fixed_amount", "5.0")))
+        return round(fixed_amt, 2), "fixed", fixed_amt
+    commission_percent = max(0.0, float(get_setting_val("ref_bonus_percent", "10.0")))
+    amt = round(float(reward_amount) * (commission_percent / 100.0), 2)
+    return amt, "percent", commission_percent
+
+def get_referrer_commission(referrer_id: int, reward_amount: float) -> float:
+    """Return calculated referral commission amount."""
+    amt, _, _ = get_referrer_commission_details(referrer_id, reward_amount)
+    return amt
+
+def award_referral_commission(cursor, sub_id: int, sub_user_id: int, reward_amount: float, now: str) -> Tuple[Optional[int], float]:
+    """Atomically record and credit referral commission once per approved submission."""
+    if get_setting_val("referral_system_active", "ON").strip().upper() != "ON":
+        return None, 0.0
+    cursor.execute("SELECT referred_by FROM users WHERE user_id = ?", (sub_user_id,))
+    user_ref = cursor.fetchone()
+    if not user_ref or not user_ref["referred_by"]:
+        return None, 0.0
+    referrer_id = int(user_ref["referred_by"])
+    if referrer_id == int(sub_user_id):
+        return None, 0.0
+    # Prevent duplicate commission for the same submission_id
+    cursor.execute("SELECT 1 FROM referral_commissions WHERE submission_id = ? LIMIT 1", (sub_id,))
+    if cursor.fetchone():
+        return None, 0.0
+    commission_bonus, comm_mode, comm_rate = get_referrer_commission_details(referrer_id, float(reward_amount))
+    if commission_bonus <= 0:
+        return None, 0.0
+    cursor.execute(
+        """
+        INSERT INTO referral_commissions
+        (referrer_id, referred_user_id, submission_id, task_amount, commission_mode, commission_rate, commission_amount, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'Credited', ?)
+        """,
+        (referrer_id, sub_user_id, sub_id, float(reward_amount), comm_mode, comm_rate, commission_bonus, now)
+    )
+    cursor.execute(
+        "UPDATE users SET balance = balance + ?, ref_earnings = ref_earnings + ? WHERE user_id = ?",
+        (commission_bonus, commission_bonus, referrer_id)
+    )
+    return referrer_id, commission_bonus
 
 def register_user(tg_user, referred_by_id=None):
     user_id = tg_user.id
@@ -1161,6 +1230,7 @@ STATE_TASK_OLD_2FA_CAT = 45
 STATE_ADMIN_VIDEO_TUTORIAL = 46
 STATE_ADMIN_WD_SCREENSHOT = 47
 STATE_WD_OPERATOR = 48
+STATE_ADMIN_REF_SEARCH = 49
 
 # -----------------------------------------------------------------------------
 # DYNAMIC MULTILINGUAL REPLY KEYBOARDS
@@ -1359,7 +1429,7 @@ def get_admin_users_keyboard(user_id: int = None, lang: str = None) -> ReplyKeyb
     l = lang or get_user_lang(user_id)
     return ReplyKeyboardMarkup([
         [kb_btn(tr(l, "btn_user_mgmt"), style="primary"), kb_btn(tr(l, "btn_admin_mgmt"), style="success")],
-        [kb_btn(tr(l, "btn_broadcast"), style="danger")],
+        [kb_btn(tr(l, "btn_adm_ref_settings"), style="primary"), kb_btn(tr(l, "btn_broadcast"), style="danger")],
         [kb_btn(tr(l, "btn_adm_back"), style="danger"), kb_btn(tr(l, "btn_main_menu"), style="danger")],
     ], resize_keyboard=True)
 
@@ -1468,10 +1538,22 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_new_user and referred_by_id and referred_by_id != user_id:
         try:
             ref_user = get_user_data(referred_by_id)
-            if ref_user:
+            if ref_user and get_setting_val("referral_system_active", "ON").strip().upper() == "ON":
+                if ref_user["custom_ref_fixed"] is not None:
+                    rate_desc = f"৳{float(ref_user['custom_ref_fixed']):g} সরাসরি বোনাস"
+                elif get_setting_val("ref_commission_mode", "percent").strip().lower() == "fixed":
+                    rate_desc = f"৳{float(get_setting_val('ref_fixed_amount', '5.0')):g} সরাসরি বোনাস"
+                else:
+                    rate_desc = f"{get_setting_val('ref_bonus_percent', '10.0')}% সরাসরি কমিশন"
+                alert_msg = (
+                    f"🎉 <b>নতুন রেফারেল যোগ হয়েছে!</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"👤 <b>ইউজার:</b> {html.escape(user.first_name)}\n"
+                    f"🆔 <b>ইউজার আইডি:</b> <code>{user_id}</code>\n\n"
+                    f"কর্মীর প্রতিটি কাজ Approved হলে আপনি পাবেন {rate_desc}!"
+                )
                 await context.bot.send_message(
                     chat_id=referred_by_id,
-                    text=tr(referred_by_id, "ref_new_user_joined", name=html.escape(user.first_name), user_id=user_id),
+                    text=alert_msg,
                     parse_mode=ParseMode.HTML
                 )
         except Exception as e:
@@ -3400,28 +3482,33 @@ async def handle_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     bot_username = (await context.bot.get_me()).username
     ref_link = f"https://t.me/{bot_username}?start={user_id}"
+    ref_code = user_data["referral_code"] or f"NX{user_id}"
+    ref_sys_on = get_setting_val("referral_system_active", "ON").strip().upper() == "ON"
+    comm_mode = get_setting_val("ref_commission_mode", "percent").strip().lower()
+    ref_fixed = get_setting_val("ref_fixed_amount", "5.0")
     ref_percent = get_setting_val("ref_bonus_percent", "10.0")
 
     custom_fixed = user_data["custom_ref_fixed"] if "custom_ref_fixed" in user_data.keys() else None
-    if custom_fixed is not None:
-        ref_text = (
-            f"👥 <b>আপনার ব্যক্তিগত রেফারেল প্রোগ্রাম</b> 💎\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"আপনার রেফারকৃত কর্মী প্রতিটি কাজ সম্পন্ন ও এপ্রুভ করালে আপনি পাবেন সরাসরি <b>৳{float(custom_fixed):g}</b> করে বোনাস (রিজেক্ট হলে কোনো বোনাস পাবেন না)।\n\n"
-            f"🔗 <b>আপনার রেফারেল লিঙ্ক:</b>\n<code>{ref_link}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📊 <b>রেফারেল ট্র্যাকার:</b>\n"
-            f"• মোট আমন্ত্রিত কর্মী: <code>{user_data['ref_count']}</code> জন\n"
-            f"• রেফারেল বোনাস থেকে আয়: <code>৳{user_data['ref_earnings']:.2f}</code>"
-        )
+    if not ref_sys_on:
+        rule_line = "⏸️ <b>রেফারেল কমিশন সাময়িকভাবে বন্ধ রয়েছে।</b> <i>(আপনার পুরোনো ব্যালেন্স ও ডাটা সম্পূর্ণ নিরাপদ আছে।)</i>"
+    elif custom_fixed is not None:
+        rule_line = f"আপনার রেফারকৃত কর্মী প্রতিটি কাজ সম্পন্ন ও এপ্রুভ করালে আপনি পাবেন সরাসরি <b>৳{float(custom_fixed):g}</b> করে বোনাস <i>(রিজেক্ট হলে কোনো বোনাস পাবেন না)</i>।"
+    elif comm_mode == "fixed":
+        rule_line = f"আপনার রেফারকৃত কর্মীর প্রতিটি Approved কাজে আপনি পাবেন সরাসরি <b>৳{float(ref_fixed):g}</b> করে ফিক্সড কমিশন <i>(রিজেক্ট হলে কোনো কমিশন পাবেন না)</i>।"
     else:
-        ref_text = tr(
-            user_id, "ref_text",
-            ref_link=ref_link,
-            ref_count=user_data['ref_count'],
-            ref_earnings=user_data['ref_earnings'],
-            ref_percent=ref_percent
-        )
+        rule_line = f"আপনার রেফারকৃত কর্মীর প্রতিটি Approved কাজে আপনি পাবেন <b>{ref_percent}%</b> সরাসরি কমিশন <i>(রিজেক্ট হলে কোনো কমিশন পাবেন না)</i>।"
+
+    ref_text = (
+        f"👥 <b>আপনার ব্যক্তিগত রেফারেল প্রোগ্রাম</b> 💎\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{rule_line}\n\n"
+        f"🆔 <b>আপনার রেফারেল কোড:</b> <code>{html.escape(ref_code)}</code>\n"
+        f"🔗 <b>আপনার রেফারেল লিঙ্ক:</b>\n<code>{ref_link}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>রেফারেল ট্র্যাকার:</b>\n"
+        f"• মোট আমন্ত্রিত কর্মী: <code>{user_data['ref_count']}</code> জন\n"
+        f"• রেফারেল বোনাস থেকে আয়: <code>৳{user_data['ref_earnings']:.2f}</code>"
+    )
     from urllib.parse import quote as _url_quote
     share_text = "💎 Join & earn money by submitting Gmail accounts! Start now:"
     share_url = f"https://t.me/share/url?url={_url_quote(ref_link, safe='')}&text={_url_quote(share_text, safe='')}"
@@ -3885,25 +3972,17 @@ async def process_bulk_approve(update: Update, context: ContextTypes.DEFAULT_TYP
                 cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (reward, sub_user_id))
                 cursor.execute("UPDATE task_submissions SET status = 'Approved', updated_at = ? WHERE submission_id = ?", (now, sub_id))
 
-                # Lifetime Referral Bonus logic
-                cursor.execute("SELECT referred_by FROM users WHERE user_id = ?", (sub_user_id,))
-                user_ref = cursor.fetchone()
-                if user_ref and user_ref["referred_by"]:
-                    referrer_id = user_ref["referred_by"]
-                    commission_bonus = get_referrer_commission(referrer_id, float(reward))
-                    if commission_bonus > 0:
-                        cursor.execute(
-                            "UPDATE users SET balance = balance + ?, ref_earnings = ref_earnings + ? WHERE user_id = ?",
-                            (commission_bonus, commission_bonus, referrer_id)
+                # Duplicate-Safe Lifetime Referral Commission logic
+                referrer_id, commission_bonus = award_referral_commission(cursor, sub_id, sub_user_id, float(reward), now)
+                if referrer_id and commission_bonus > 0:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=referrer_id,
+                            text=tr(referrer_id, "user_ref_commission", bonus=commission_bonus),
+                            parse_mode=ParseMode.HTML
                         )
-                        try:
-                            await context.bot.send_message(
-                                chat_id=referrer_id,
-                                text=tr(referrer_id, "user_ref_commission", bonus=commission_bonus),
-                                parse_mode=ParseMode.HTML
-                            )
-                        except Exception as e:
-                            logger.error(f"Failed to notify referrer {referrer_id}: {e}")
+                    except Exception as e:
+                        logger.error(f"Failed to notify referrer {referrer_id}: {e}")
 
                 conn.commit()
                 approved_count += 1
@@ -4299,6 +4378,193 @@ async def admin_excel_clear_cb(update: Update, context: ContextTypes.DEFAULT_TYP
         )
 
 # --- USER MANAGEMENT & ADMIN CONTROL PANELS ---
+
+# --- ADMIN REFERRAL SETTINGS, HISTORY & REPORT ---
+def _build_ref_settings_view(user_id: int):
+    sys_on = get_setting_val("referral_system_active", "ON").strip().upper()
+    mode = get_setting_val("ref_commission_mode", "percent").strip().lower()
+    fixed_amt = get_setting_val("ref_fixed_amount", "5.0")
+    pct_val = get_setting_val("ref_bonus_percent", "10.0")
+    with get_db() as conn:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*), COALESCE(SUM(commission_amount), 0.0) FROM referral_commissions WHERE status = 'Credited'")
+        row = c.fetchone()
+        total_tx = row[0] if row else 0
+        total_comm = float(row[1]) if row else 0.0
+        c.execute("SELECT COUNT(*) FROM users WHERE referred_by IS NOT NULL")
+        total_refs = c.fetchone()[0]
+
+    status_badge = "🟢 ON" if sys_on == "ON" else "🔴 OFF"
+    mode_badge = "💵 Fixed Amount" if mode == "fixed" else "📊 Percentage (%)"
+    active_rate_line = f"৳{float(fixed_amt):g} / approved task" if mode == "fixed" else f"{pct_val}% of task amount"
+    msg = (
+        f"👥 <b>Referral Settings & Analytics</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚡ <b>Referral System:</b> {status_badge}\n"
+        f"⚙️ <b>Active Mode:</b> {mode_badge}\n"
+        f"💰 <b>Current Commission:</b> <code>{active_rate_line}</code>\n"
+        f"💵 <b>Fixed Amount:</b> <code>৳{float(fixed_amt):g}</code>  |  📊 <b>Percent:</b> <code>{pct_val}%</code>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>মোট রেফারকৃত ইউজার:</b> {total_refs} জন\n"
+        f"🧾 <b>মোট কমিশন লেনদেন:</b> {total_tx} টি (৳{total_comm:.2f})"
+    )
+    kb = InlineKeyboardMarkup([
+        [ikb_btn(f"Referral System: {sys_on}", style=("success" if sys_on == "ON" else "danger"), callback_data="adm_ref_toggle")],
+        [
+            ikb_btn(("✓ " if mode == "fixed" else "") + "Fixed Mode (৳)", style=("success" if mode == "fixed" else "primary"), callback_data="adm_ref_mode_fixed"),
+            ikb_btn(("✓ " if mode == "percent" else "") + "Percentage Mode (%)", style=("success" if mode == "percent" else "primary"), callback_data="adm_ref_mode_percent"),
+        ],
+        [
+            ikb_btn(f"✏️ Fixed (৳{float(fixed_amt):g})", style="primary", callback_data="adm_edit_ref_fixed_amount"),
+            ikb_btn(f"✏️ Percent ({pct_val}%)", style="primary", callback_data="adm_edit_ref_bonus_percent"),
+        ],
+        [
+            ikb_btn("📜 Commission History", style="success", callback_data="adm_ref_history_0"),
+            ikb_btn("📈 User-wise Report", style="primary", callback_data="adm_ref_report_0"),
+        ],
+        [ikb_btn("🎁 Custom User Bonus (৳)", style="primary", callback_data="adm_usr_set_ref")],
+        [ikb_btn("↩️ Admin Menu", style="danger", callback_data="adm_back_to_admin")]
+    ])
+    return msg, kb
+
+async def admin_referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_admin(user_id):
+        return
+    msg, kb = _build_ref_settings_view(user_id)
+    await update.message.reply_text(msg, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+def _build_ref_history_view(page: int = 0):
+    per_page = 10
+    offset = max(0, page) * per_page
+    with get_db() as conn:
+        c = conn.cursor()
+        total = c.execute("SELECT COUNT(*) FROM referral_commissions").fetchone()[0]
+        rows = c.execute(
+            """
+            SELECT rc.*, u1.username AS ref_uname, u2.username AS worker_uname
+            FROM referral_commissions rc
+            LEFT JOIN users u1 ON u1.user_id = rc.referrer_id
+            LEFT JOIN users u2 ON u2.user_id = rc.referred_user_id
+            ORDER BY rc.id DESC LIMIT ? OFFSET ?
+            """,
+            (per_page, offset)
+        ).fetchall()
+    if not rows:
+        txt = "📜 <b>Commission History</b>\n━━━━━━━━━━━━━━━━━━━━━━\nএখনো কোনো রেফারেল কমিশন রেকর্ড নেই।"
+    else:
+        lines = []
+        for r in rows:
+            ru = f"@{r['ref_uname']}" if r["ref_uname"] else str(r["referrer_id"])
+            wu = f"@{r['worker_uname']}" if r["worker_uname"] else str(r["referred_user_id"])
+            m_lbl = "Fixed" if r["commission_mode"] == "fixed" else "Custom" if r["commission_mode"] == "custom_fixed" else f"{r['commission_rate']:g}%"
+            lines.append(
+                f"• <b>#{r['id']}</b> | Task #{r['submission_id']} | <b>+৳{r['commission_amount']:.2f}</b> ({m_lbl})\n"
+                f"  👤 Ref: <code>{html.escape(ru)}</code> ← Worker: <code>{html.escape(wu)}</code>\n"
+                f"  🕒 {r['created_at']}"
+            )
+        txt = f"📜 <b>Commission History</b> (Page {page + 1}) — মোট {total} টি\n━━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines)
+    nav = []
+    if page > 0:
+        nav.append(ikb_btn("⬅️ Prev", style="primary", callback_data=f"adm_ref_history_{page - 1}"))
+    if offset + per_page < total:
+        nav.append(ikb_btn("Next ➡️", style="primary", callback_data=f"adm_ref_history_{page + 1}"))
+    btns = []
+    if nav:
+        btns.append(nav)
+    btns.append([ikb_btn("↩️ Back to Referral Settings", style="danger", callback_data="adm_ref_home")])
+    return txt, InlineKeyboardMarkup(btns)
+
+def _build_ref_report_view(page: int = 0):
+    per_page = 10
+    offset = max(0, page) * per_page
+    with get_db() as conn:
+        c = conn.cursor()
+        total = c.execute("SELECT COUNT(*) FROM users WHERE ref_count > 0 OR ref_earnings > 0").fetchone()[0]
+        rows = c.execute(
+            """
+            SELECT u.user_id, u.username, u.full_name, u.ref_count, u.ref_earnings, u.custom_ref_fixed,
+                   (SELECT COUNT(*) FROM referral_commissions rc WHERE rc.referrer_id = u.user_id) AS tx_cnt
+            FROM users u
+            WHERE u.ref_count > 0 OR u.ref_earnings > 0
+            ORDER BY u.ref_earnings DESC, u.ref_count DESC
+            LIMIT ? OFFSET ?
+            """,
+            (per_page, offset)
+        ).fetchall()
+    if not rows:
+        txt = "📈 <b>User-wise Referral Report</b>\n━━━━━━━━━━━━━━━━━━━━━━\nএখনো কোনো রেফারার ডাটা পাওয়া যায়নি।"
+    else:
+        lines = []
+        for idx, r in enumerate(rows, offset + 1):
+            uname = f"@{r['username']}" if r["username"] else html.escape(r["full_name"] or "User")
+            cust = f" | Custom: ৳{float(r['custom_ref_fixed']):g}" if r["custom_ref_fixed"] is not None else ""
+            lines.append(
+                f"{idx}. <b>{html.escape(uname)}</b> (<code>{r['user_id']}</code>)\n"
+                f"   👥 Invited: <b>{r['ref_count']}</b> | ✅ Paid Tasks: <b>{r['tx_cnt']}</b> | 💰 Earned: <b>৳{r['ref_earnings']:.2f}</b>{cust}"
+            )
+        txt = f"📈 <b>User-wise Referral Report</b> (Page {page + 1}) — মোট {total} জন\n━━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines)
+    nav = []
+    if page > 0:
+        nav.append(ikb_btn("⬅️ Prev", style="primary", callback_data=f"adm_ref_report_{page - 1}"))
+    if offset + per_page < total:
+        nav.append(ikb_btn("Next ➡️", style="primary", callback_data=f"adm_ref_report_{page + 1}"))
+    btns = [[ikb_btn("🔍 Search User Ref Report", style="success", callback_data="adm_ref_user_lookup")]]
+    if nav:
+        btns.append(nav)
+    btns.append([ikb_btn("↩️ Back to Referral Settings", style="danger", callback_data="adm_ref_home")])
+    return txt, InlineKeyboardMarkup(btns)
+
+async def process_admin_ref_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_admin(user_id):
+        return ConversationHandler.END
+    q = (update.message.text or "").strip().replace("@", "")
+    if is_menu_or_admin_button(q):
+        clear_user_state(context)
+        return ConversationHandler.END
+    with get_db() as conn:
+        c = conn.cursor()
+        if q.isdigit():
+            u = c.execute("SELECT * FROM users WHERE user_id = ?", (int(q),)).fetchone()
+        else:
+            u = c.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (q,)).fetchone()
+        if not u:
+            await update.message.reply_text("❌ ইউজার পাওয়া যায়নি!", reply_markup=get_admin_users_keyboard(user_id))
+            clear_user_state(context)
+            return ConversationHandler.END
+        tx_cnt, tx_sum = c.execute(
+            "SELECT COUNT(*), COALESCE(SUM(commission_amount), 0.0) FROM referral_commissions WHERE referrer_id = ?",
+            (u["user_id"],)
+        ).fetchone()
+        invited_rows = c.execute(
+            "SELECT user_id, username, full_name FROM users WHERE referred_by = ? ORDER BY joined_at DESC LIMIT 10",
+            (u["user_id"],)
+        ).fetchall()
+    inv_lines = "\n".join(
+        f"• <code>{x['user_id']}</code> ({html.escape('@' + x['username'] if x['username'] else (x['full_name'] or 'User'))})"
+        for x in invited_rows
+    ) if invited_rows else "কেউ নেই"
+    uname = f"@{u['username']}" if u["username"] else html.escape(u["full_name"] or "N/A")
+    cust = f"৳{float(u['custom_ref_fixed']):g} (Custom Fixed)" if u["custom_ref_fixed"] is not None else "Global Default"
+    msg = (
+        f"📈 <b>User Referral Report</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>User:</b> {html.escape(uname)} (<code>{u['user_id']}</code>)\n"
+        f"🆔 <b>Ref Code:</b> <code>{html.escape(u['referral_code'] or '')}</code>\n"
+        f"🎁 <b>Commission Rule:</b> {cust}\n"
+        f"👥 <b>Total Invited:</b> {u['ref_count']} জন\n"
+        f"✅ <b>Commission Transactions:</b> {tx_cnt} টি\n"
+        f"💰 <b>Total Earned (DB / History):</b> ৳{u['ref_earnings']:.2f} / ৳{float(tx_sum):.2f}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>সাম্প্রতিক রেফারকৃত কর্মী:</b>\n{inv_lines}"
+    )
+    await update.message.reply_text(
+        msg,
+        reply_markup=InlineKeyboardMarkup([[ikb_btn("↩️ Back to Referral Settings", style="danger", callback_data="adm_ref_home")]]),
+        parse_mode=ParseMode.HTML
+    )
+    clear_user_state(context)
+    return ConversationHandler.END
+
 async def admin_user_management(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not is_admin(user_id):
@@ -5008,6 +5274,38 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     data = query.data
 
+    if data == "adm_ref_home":
+        msg, kb = _build_ref_settings_view(user_id)
+        await query.edit_message_text(msg, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+    if data == "adm_ref_toggle":
+        cur_s = get_setting_val("referral_system_active", "ON").strip().upper()
+        set_setting_val("referral_system_active", "OFF" if cur_s == "ON" else "ON")
+        msg, kb = _build_ref_settings_view(user_id)
+        await query.edit_message_text(msg, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+    if data in ("adm_ref_mode_fixed", "adm_ref_mode_percent"):
+        set_setting_val("ref_commission_mode", "fixed" if data == "adm_ref_mode_fixed" else "percent")
+        msg, kb = _build_ref_settings_view(user_id)
+        await query.edit_message_text(msg, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+    if data.startswith("adm_ref_history_"):
+        pg = int(data.replace("adm_ref_history_", ""))
+        txt, kb = _build_ref_history_view(pg)
+        await query.edit_message_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+    if data.startswith("adm_ref_report_"):
+        pg = int(data.replace("adm_ref_report_", ""))
+        txt, kb = _build_ref_report_view(pg)
+        await query.edit_message_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+    if data == "adm_ref_user_lookup":
+        await query.edit_message_text(
+            "🔍 <b>User-wise Referral Report সার্চ</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            "যার রেফারেল রিপোর্ট দেখতে চান তার <b>Telegram User ID</b> অথবা <b>@Username</b> লিখুন:",
+            parse_mode=ParseMode.HTML
+        )
+        return STATE_ADMIN_REF_SEARCH
     if data == "adm_hub_fresh":
         msg, kb = _build_fresh_hub(user_id)
         await query.edit_message_text(msg, reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -5093,7 +5391,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         rb = get_setting_val("ref_bonus_percent", "10.0")
         kb = InlineKeyboardMarkup([
             [ikb_btn(f"🛠️ Maintenance: {mt}", style="primary", callback_data="adm_toggle_maintenance_mode"),
-             ikb_btn(f"👥 Ref Bonus ({rb}%)", style="success", callback_data="adm_edit_ref_bonus_percent")],
+             ikb_btn("👥 Referral Settings", style="success", callback_data="adm_ref_home")],
             [ikb_btn("↩️ Back to Settings", style="danger", callback_data="adm_sys_home")]
         ])
         await query.edit_message_text("🛠️ <b>Maintenance & Ref Bonus</b>", reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -5351,24 +5649,16 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (sub["reward_amount"], sub["user_id"]))
             cursor.execute("UPDATE task_submissions SET status = 'Approved', updated_at = ? WHERE submission_id = ?", (now, sub_id))
 
-            cursor.execute("SELECT referred_by FROM users WHERE user_id = ?", (sub["user_id"],))
-            user_ref = cursor.fetchone()
-            if user_ref and user_ref["referred_by"]:
-                referrer_id = user_ref["referred_by"]
-                commission_bonus = get_referrer_commission(referrer_id, float(sub["reward_amount"]))
-                if commission_bonus > 0:
-                    cursor.execute(
-                        "UPDATE users SET balance = balance + ?, ref_earnings = ref_earnings + ? WHERE user_id = ?",
-                        (commission_bonus, commission_bonus, referrer_id)
+            referrer_id, commission_bonus = award_referral_commission(cursor, sub_id, sub["user_id"], float(sub["reward_amount"]), now)
+            if referrer_id and commission_bonus > 0:
+                try:
+                    await context.bot.send_message(
+                        chat_id=referrer_id,
+                        text=tr(referrer_id, "user_ref_commission", bonus=commission_bonus),
+                        parse_mode=ParseMode.HTML
                     )
-                    try:
-                        await context.bot.send_message(
-                            chat_id=referrer_id,
-                            text=tr(referrer_id, "user_ref_commission", bonus=commission_bonus),
-                            parse_mode=ParseMode.HTML
-                        )
-                    except Exception as e:
-                        logger.error(f"Error notifying referrer {referrer_id}: {e}")
+                except Exception as e:
+                    logger.error(f"Error notifying referrer {referrer_id}: {e}")
             conn.commit()
 
         task_display = sub["task_type"].upper()
@@ -5876,6 +6166,15 @@ async def process_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if key in ("task_notify_chat", "wd_notify_chat", "backup_notify_chat", "payout_log_chat"):
             if val.lower() in ("off", "default", "reset", "none", "clear"):
                 val = ""
+        if key in ("ref_fixed_amount", "ref_bonus_percent"):
+            try:
+                num_v = float(val)
+                if num_v < 0:
+                    raise ValueError
+                val = str(num_v)
+            except ValueError:
+                await update.message.reply_text("❌ সঠিক সংখ্যা লিখুন (যেমন: 5 অথবা 10)।", reply_markup=get_cancel_keyboard(user_id))
+                return STATE_ADMIN_SETTING_VAL
         set_setting_val(key, val)
         await update.message.reply_text(
             f"✅ <code>{html.escape(key)}</code> updated to <code>{html.escape(val)}</code>.",
@@ -6289,6 +6588,7 @@ def main():
     btn_adm_excel_re = r"^📊\ Spreadsheet\ UI$"
     btn_adm_user_mgmt_re = r"^👥\ User\ Management$"
     btn_adm_admin_mgmt_re = r"^👑\ Admin\ Control$"
+    btn_adm_ref_settings_re = r"^👥\ Referral\ Settings$"
     btn_adm_grp_tasks_re = r"^📋\ Tasks\ &\ Payouts$"
     btn_adm_grp_rates_re = r"^🏷️\ Prices\ &\ Passwords$"
     btn_adm_grp_users_re = r"^👥\ Users\ &\ Broadcast$"
@@ -6298,7 +6598,7 @@ def main():
     btn_adm_hub_used_re = r"^💠\ New\ Used\ Gmail\ \(Admin\)$"
     btn_adm_hub_old_re = r"^♻️\ Old\ Gmail\ \(Admin\)$"
 
-    all_menu_buttons_re = r"^(🎬\ Video\ Tutorial|📖\ Work\ Rules|⚡\ Gmail\ Work|👛\ Wallet|👥\ My\ Referrals|💸\ Withdraw|🎧\ Support|🌐\ Language|👑\ Admin\ Panel|🏠\ Main\ Menu|✖️\ Cancel|✦\ New\ Fresh\ Gmail|📦\ Bulk\ Gmail\ Work|♻️\ Old\ Gmail\ Work|✦\ Single\ Fresh\ Gmail|📦\ Bulk\ Fresh\ Gmail|🔐\ Fresh\ Gmail\ 2FA|♻️\ Single\ Old\ Gmail|📦\ Bulk\ Old\ Gmail|🔐\ Old\ Gmail\ 2FA|↩️\ Back\ to\ Gmail\ Work|✅\ Submit\ Gmail|💳\ Bkash|💳\ Nagad|💎\ USDT\ \(BEP\-20\)|🔶\ Binance\ UID|📩\ Pending\ Tasks|⏳\ Held\ Tasks|🔍\ Task\ Search|📂\ User\ Export|🔑\ Password\ Manager|🏷️\ Price\ Manager|💸\ Withdraw\ Requests|⚙️\ System\ Settings|📈\ Live\ Stats|📢\ Broadcast|💾\ Backup\ DB|🔄\ Restore\ DB|♻️\ Old\ Gmail\ Categories|✅\ Approve\ All|✖️\ Reject\ All|📊\ Spreadsheet\ UI|👥\ User\ Management|👑\ Admin\ Control|👑\ Admin\ Menu|💠\ New\ Used\ Gmail|💠\ Single\ Used\ Gmail|📦\ Bulk\ Used\ Gmail|📋\ Tasks\ &\ Payouts|🏷️\ Prices\ &\ Passwords|👥\ Users\ &\ Broadcast|⚙️\ Settings\ &\ Backup|↩️\ Back\ to\ Admin\ Panel|✦\ New\ Fresh\ Gmail\ \(Admin\)|💠\ New\ Used\ Gmail\ \(Admin\)|♻️\ Old\ Gmail\ \(Admin\))$"
+    all_menu_buttons_re = r"^(🎬\ Video\ Tutorial|📖\ Work\ Rules|⚡\ Gmail\ Work|👛\ Wallet|👥\ My\ Referrals|💸\ Withdraw|🎧\ Support|🌐\ Language|👑\ Admin\ Panel|🏠\ Main\ Menu|✖️\ Cancel|✦\ New\ Fresh\ Gmail|📦\ Bulk\ Gmail\ Work|♻️\ Old\ Gmail\ Work|✦\ Single\ Fresh\ Gmail|📦\ Bulk\ Fresh\ Gmail|🔐\ Fresh\ Gmail\ 2FA|♻️\ Single\ Old\ Gmail|📦\ Bulk\ Old\ Gmail|🔐\ Old\ Gmail\ 2FA|↩️\ Back\ to\ Gmail\ Work|✅\ Submit\ Gmail|💳\ Bkash|💳\ Nagad|💎\ USDT\ \(BEP\-20\)|🔶\ Binance\ UID|📩\ Pending\ Tasks|⏳\ Held\ Tasks|🔍\ Task\ Search|📂\ User\ Export|🔑\ Password\ Manager|🏷️\ Price\ Manager|💸\ Withdraw\ Requests|⚙️\ System\ Settings|📈\ Live\ Stats|📢\ Broadcast|💾\ Backup\ DB|🔄\ Restore\ DB|♻️\ Old\ Gmail\ Categories|✅\ Approve\ All|✖️\ Reject\ All|📊\ Spreadsheet\ UI|👥\ User\ Management|👑\ Admin\ Control|👥\ Referral\ Settings|👑\ Admin\ Menu|💠\ New\ Used\ Gmail|💠\ Single\ Used\ Gmail|📦\ Bulk\ Used\ Gmail|📋\ Tasks\ &\ Payouts|🏷️\ Prices\ &\ Passwords|👥\ Users\ &\ Broadcast|⚙️\ Settings\ &\ Backup|↩️\ Back\ to\ Admin\ Panel|✦\ New\ Fresh\ Gmail\ \(Admin\)|💠\ New\ Used\ Gmail\ \(Admin\)|♻️\ Old\ Gmail\ \(Admin\))$"
     not_menu_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(all_menu_buttons_re)
 
     common_nav_fallbacks = [
@@ -6503,6 +6803,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(btn_adm_excel_re), admin_excel_export_menu), group=0)
     app.add_handler(MessageHandler(filters.Regex(btn_adm_user_mgmt_re), admin_user_management), group=0)
     app.add_handler(MessageHandler(filters.Regex(btn_adm_admin_mgmt_re), admin_control_panel), group=0)
+    app.add_handler(MessageHandler(filters.Regex(btn_adm_ref_settings_re), admin_referral_settings), group=0)
     app.add_handler(MessageHandler(filters.Regex(btn_adm_backup_re), admin_backup_db), group=0)
     app.add_handler(CommandHandler("backup", admin_backup_db), group=0)
     app.add_handler(MessageHandler(filters.Regex(btn_adm_old_cats_re), admin_old_categories_menu), group=0)
@@ -6562,7 +6863,7 @@ def main():
             CommandHandler("restore", admin_restore_prompt),
             CallbackQueryHandler(
                 admin_callback_handler,
-                pattern="^(adm_usr_ban|adm_usr_unban|adm_usr_add_bal|adm_usr_sub_bal|adm_usr_search|adm_usr_set_ref|adm_add_subadmin|adm_rem_subadmin|adm_edit_(?!force_channels_list)|adm_fj_add|adm_oldcat_add|adm_oldcat_editnorm_|adm_oldcat_edit2fa_|adm_pay_ss_wd_|adm_rej_custom_)"
+                pattern="^(adm_usr_ban|adm_usr_unban|adm_usr_add_bal|adm_usr_sub_bal|adm_usr_search|adm_usr_set_ref|adm_ref_user_lookup|adm_add_subadmin|adm_rem_subadmin|adm_edit_(?!force_channels_list)|adm_fj_add|adm_oldcat_add|adm_oldcat_editnorm_|adm_oldcat_edit2fa_|adm_pay_ss_wd_|adm_rej_custom_)"
             ),
         ],
         states={
@@ -6614,6 +6915,9 @@ def main():
             STATE_ADMIN_SET_REF_BONUS: [
                 MessageHandler(not_menu_text, process_admin_set_ref_bonus),
             ],
+            STATE_ADMIN_REF_SEARCH: [
+                MessageHandler(not_menu_text, process_admin_ref_search),
+            ],
             STATE_ADMIN_RESTORE_DB: [
                 MessageHandler(filters.Document.ALL, process_admin_restore_db),
                 MessageHandler(not_menu_text, process_admin_restore_db),
@@ -6660,7 +6964,7 @@ def main():
     app.add_handler(CallbackQueryHandler(admin_excel_clear_cb, pattern="^adm_cls_"))
     app.add_handler(CallbackQueryHandler(
         admin_callback_handler,
-        pattern="^(adm_app_sub_|adm_hold_sub_|adm_rej_prompt_|adm_rej_act_|adm_app_wd_|adm_rej_wd_|adm_back_to_admin|adm_toggle_|adm_edit_force_channels_list|adm_fj_del_|adm_fj_clear|adm_oldcat_del_|adm_usr_banned_list|adm_usr_reset_balances|adm_hub_|adm_old_cats_inline|adm_sys_|adm_wd_cfg_)"
+        pattern="^(adm_app_sub_|adm_hold_sub_|adm_rej_prompt_|adm_rej_act_|adm_app_wd_|adm_rej_wd_|adm_back_to_admin|adm_toggle_|adm_edit_force_channels_list|adm_fj_del_|adm_fj_clear|adm_oldcat_del_|adm_usr_banned_list|adm_usr_reset_balances|adm_hub_|adm_old_cats_inline|adm_sys_|adm_wd_cfg_|adm_ref_home|adm_ref_toggle|adm_ref_mode_|adm_ref_history_|adm_ref_report_)"
     ))
 
     app.add_handler(CallbackQueryHandler(expired_callback_fallback), group=0)
