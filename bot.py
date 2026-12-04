@@ -3482,7 +3482,6 @@ async def handle_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     bot_username = (await context.bot.get_me()).username
     ref_link = f"https://t.me/{bot_username}?start={user_id}"
-    ref_code = user_data["referral_code"] or f"NX{user_id}"
     ref_sys_on = get_setting_val("referral_system_active", "ON").strip().upper() == "ON"
     comm_mode = get_setting_val("ref_commission_mode", "percent").strip().lower()
     ref_fixed = get_setting_val("ref_fixed_amount", "5.0")
@@ -3502,7 +3501,6 @@ async def handle_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"👥 <b>আপনার ব্যক্তিগত রেফারেল প্রোগ্রাম</b> 💎\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"{rule_line}\n\n"
-        f"🆔 <b>আপনার রেফারেল কোড:</b> <code>{html.escape(ref_code)}</code>\n"
         f"🔗 <b>আপনার রেফারেল লিঙ্ক:</b>\n<code>{ref_link}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"📊 <b>রেফারেল ট্র্যাকার:</b>\n"
